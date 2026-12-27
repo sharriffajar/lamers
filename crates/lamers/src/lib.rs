@@ -2,4 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-pub use lamers_core::{MAP_ID, VERSION};
+pub use lamers_core::{
+    ChannelMode, Mp3Config, Mp3Encoder, VbrMode, MAP_ID, SAMPLES_PER_FRAME, SAMPLES_PER_GRANULE,
+    VERSION,
+};

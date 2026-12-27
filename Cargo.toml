@@ -5,6 +5,7 @@ members = [
     "crates/lamers-core",
     "crates/lamers-capi",
     "crates/lamers-diff-test",
+    "crates/lamers-web",
 ]
 
 [workspace.package]

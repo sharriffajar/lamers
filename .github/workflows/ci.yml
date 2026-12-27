@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-abi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - name: Install FFmpeg and system libmp3lame
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg libmp3lame0
+
+      - name: Run workspace unit & hardening tests
+        run: cargo test --workspace
+
+      - name: Clippy check
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release libmp3lame.so.0
+        run: |
+          cargo build --release -p lamers-capi
+          ln -sf libmp3lame.so target/release/libmp3lame.so.0
+
+      - name: Verify SONAME, 191 locked symbols, and clean DT_NEEDED
+        run: |
+          readelf -d target/release/libmp3lame.so | grep -E 'SONAME|NEEDED'
+          diff -u <(grep '^lame_' docs/abi_symbols_lock.txt | sort) <(nm -D --defined-only target/release/libmp3lame.so | awk '{print $3}' | grep '^lame_' | sort)
+
+      - name: Differential parity against system libmp3lame.so.0
+        run: cargo run --release -p lamers-diff-test
+
+      - name: Build WASM playground module
+        run: |
+          cargo build --release --target wasm32-unknown-unknown -p lamers-web
+          cp target/wasm32-unknown-unknown/release/lamers_web.wasm web/lamers_web.wasm
+          ls -lh web/lamers_web.wasm

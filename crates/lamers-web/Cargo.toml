@@ -1,0 +1,13 @@
+[package]
+name = "lamers-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zero-dependency WASM MP3 encoder module for lamers playground"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+lamers-core.workspace = true
