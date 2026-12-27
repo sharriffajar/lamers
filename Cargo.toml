@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lamers",
+    "crates/lamers-core",
+    "crates/lamers-capi",
+    "crates/lamers-diff-test",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.78"
+repository = "https://github.com/sharriffajar/lamers"
+homepage = "https://nvm.web.id/lamers/"
+keywords = ["mp3", "lame", "libmp3lame", "audio-encoder", "ffmpeg"]
+categories = ["multimedia::audio"]
+
+[workspace.dependencies]
+lamers-core = { path = "crates/lamers-core", version = "0.1.0" }
