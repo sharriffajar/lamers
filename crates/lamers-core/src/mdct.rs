@@ -19,14 +19,10 @@ pub enum BlockType {
 
 /// Precomputed MDCT windows and cosine basis tables.
 pub struct MdctTables {
-    /// 4 window shapes indexed by `BlockType as usize`, length 36.
-    win_long: [[f64; 36]; 4],
-    /// Short sine window, length 12.
-    win_short: [f64; 12],
-    /// Long MDCT cosine basis `[k][n]` for `k in 0..18, n in 0..36`.
-    cos_long: [[f64; 36]; 18],
-    /// Short MDCT cosine basis `[k][n]` for `k in 0..6, n in 0..12`.
-    cos_short: [[f64; 12]; 6],
+    /// Pre-windowed long MDCT cosine basis `[block_type][k][n]` scaled by `1/18`.
+    cos_long_win: [[[f64; 36]; 18]; 4],
+    /// Pre-windowed short MDCT cosine basis `[k][n]` scaled by `1/6`.
+    cos_short_win: [[f64; 12]; 6],
     /// Anti-aliasing butterfly coefficients.
     aa_cs: [f64; 8],
     aa_ca: [f64; 8],
@@ -75,27 +71,29 @@ impl MdctTables {
             *v = (PI / 12.0 * (i as f64 + 0.5)).sin();
         }
 
-        let mut cos_long = [[0.0f64; 36]; 18];
-        for (k, row) in cos_long.iter_mut().enumerate() {
-            for (n, cell) in row.iter_mut().enumerate() {
-                *cell = (PI / 72.0 * (2.0 * n as f64 + 19.0) * (2.0 * k as f64 + 1.0)).cos();
+        let mut cos_long_win = [[[0.0f64; 36]; 18]; 4];
+        for (bt, bt_table) in cos_long_win.iter_mut().enumerate() {
+            for (k, row) in bt_table.iter_mut().enumerate() {
+                for (n, cell) in row.iter_mut().enumerate() {
+                    let c = (PI / 72.0 * (2.0 * n as f64 + 19.0) * (2.0 * k as f64 + 1.0)).cos();
+                    *cell = win_long[bt][n] * c * (1.0 / 18.0);
+                }
             }
         }
 
-        let mut cos_short = [[0.0f64; 12]; 6];
-        for (k, row) in cos_short.iter_mut().enumerate() {
+        let mut cos_short_win = [[0.0f64; 12]; 6];
+        for (k, row) in cos_short_win.iter_mut().enumerate() {
             for (n, cell) in row.iter_mut().enumerate() {
-                *cell = (PI / 24.0 * (2.0 * n as f64 + 7.0) * (2.0 * k as f64 + 1.0)).cos();
+                let c = (PI / 24.0 * (2.0 * n as f64 + 7.0) * (2.0 * k as f64 + 1.0)).cos();
+                *cell = win_short[n] * c * (1.0 / 6.0);
             }
         }
 
         let (aa_cs, aa_ca) = anti_alias_coeffs();
 
         Self {
-            win_long,
-            win_short,
-            cos_long,
-            cos_short,
+            cos_long_win,
+            cos_short_win,
             aa_cs,
             aa_ca,
         }
@@ -124,17 +122,14 @@ impl MdctTables {
                 let mut tmp = [[0.0f64; 6]; 3];
                 for (w, tmp_w) in tmp.iter_mut().enumerate() {
                     let offset = 6 * (w + 1);
-                    let mut xw = [0.0f64; 12];
-                    for n in 0..12 {
-                        xw[n] = input[offset + n] * self.win_short[n];
-                    }
+                    let xw = &input[offset..offset + 12];
                     for (k, cell) in tmp_w.iter_mut().enumerate() {
+                        let row = &self.cos_short_win[k];
                         let mut sum = 0.0f64;
-                        let row = &self.cos_short[k];
                         for n in 0..12 {
                             sum += xw[n] * row[n];
                         }
-                        *cell = sum * (1.0 / 6.0);
+                        *cell = sum;
                     }
                 }
                 // Reorder into [k][w] as expected by MPEG-1 Layer III short-block decoder.
@@ -144,18 +139,13 @@ impl MdctTables {
                     }
                 }
             } else {
-                let win = &self.win_long[block_type as usize];
-                let mut xw = [0.0f64; 36];
-                for n in 0..36 {
-                    xw[n] = input[n] * win[n];
-                }
-                for k in 0..18 {
+                let basis = &self.cos_long_win[block_type as usize];
+                for (k, row) in basis.iter().enumerate() {
                     let mut sum = 0.0f64;
-                    let row = &self.cos_long[k];
                     for n in 0..36 {
-                        sum += xw[n] * row[n];
+                        sum += input[n] * row[n];
                     }
-                    xr[out_base + k] = sum * (1.0 / 18.0);
+                    xr[out_base + k] = sum;
                 }
             }
         }

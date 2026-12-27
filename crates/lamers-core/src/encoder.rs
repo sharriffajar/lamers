@@ -297,24 +297,30 @@ impl Mp3Encoder {
     }
 
     fn drain_frames(&mut self) -> Vec<u8> {
-        let mut out = Vec::new();
-        while self.pcm_buf[0].len() >= SAMPLES_PER_FRAME {
+        let n_frames = self.pcm_buf[0].len() / SAMPLES_PER_FRAME;
+        if n_frames == 0 {
+            return Vec::new();
+        }
+        let est_frame = frame_size_bytes(self.actual_bitrate_kbps, self.config.sample_rate, true);
+        let mut out = Vec::with_capacity(n_frames * est_frame);
+        let mut offset = 0usize;
+        for _ in 0..n_frames {
             let mut pcm_frame = [[0.0f64; SAMPLES_PER_FRAME]; 2];
-            pcm_frame[0].copy_from_slice(&self.pcm_buf[0][..SAMPLES_PER_FRAME]);
-            self.pcm_buf[0].drain(..SAMPLES_PER_FRAME);
-
+            pcm_frame[0].copy_from_slice(&self.pcm_buf[0][offset..offset + SAMPLES_PER_FRAME]);
             if self.config.channels == 2 {
-                pcm_frame[1].copy_from_slice(&self.pcm_buf[1][..SAMPLES_PER_FRAME]);
-                self.pcm_buf[1].drain(..SAMPLES_PER_FRAME);
+                pcm_frame[1].copy_from_slice(&self.pcm_buf[1][offset..offset + SAMPLES_PER_FRAME]);
             }
-
-            let frame_bytes = self.encode_single_frame(&pcm_frame);
-            out.extend_from_slice(&frame_bytes);
+            offset += SAMPLES_PER_FRAME;
+            self.encode_single_frame_into(&pcm_frame, &mut out);
+        }
+        self.pcm_buf[0].drain(..offset);
+        if self.config.channels == 2 {
+            self.pcm_buf[1].drain(..offset);
         }
         out
     }
 
-    fn encode_single_frame(&mut self, pcm: &[[f64; SAMPLES_PER_FRAME]; 2]) -> Vec<u8> {
+    fn encode_single_frame_into(&mut self, pcm: &[[f64; SAMPLES_PER_FRAME]; 2], out: &mut Vec<u8>) {
         let channels = self.config.channels;
         let mut br_idx = self.bitrate_index;
         let mut br_kbps = self.actual_bitrate_kbps;
@@ -422,15 +428,15 @@ impl Mp3Encoder {
         };
 
         let main_bytes = main_bw.into_bytes();
-        let frame = self.reservoir.pack_frame(
+        self.reservoir.pack_frame_into(
             header,
             BITRATES_KBPS[br_idx as usize],
             self.config.sample_rate,
             channels,
             &side_info,
             &main_bytes,
+            out,
         );
         self.frames_encoded += 1;
-        frame
     }
 }

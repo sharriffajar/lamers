@@ -117,11 +117,42 @@ impl BitReservoir {
         self.pending.clear();
     }
 
-    /// Pack a single complete MPEG-1 Layer III frame.
+    /// Pack a single complete MPEG-1 Layer III frame directly into `out`.
     ///
     /// Currently emits zero-backpointer self-contained frames (`main_data_begin = 0`)
     /// so every frame can be decoded independently and concatenated cleanly while
     /// reserving the API for cross-frame reservoir tracking.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pack_frame_into(
+        &mut self,
+        header: FrameHeader,
+        bitrate_kbps: u32,
+        sample_rate: u32,
+        channels: usize,
+        granules: &[[GranuleSideInfo; 2]; 2],
+        main_data_bytes: &[u8],
+        out: &mut Vec<u8>,
+    ) {
+        let frame_bytes = frame_size_bytes(bitrate_kbps, sample_rate, header.padding);
+        let side_bytes = side_info_bytes(channels);
+        let payload_bytes = frame_bytes - 4 - side_bytes;
+
+        let mut bw = BitWriter::with_capacity(4 + side_bytes);
+        header.write_to(&mut bw);
+        write_side_info(&mut bw, channels, 0, granules);
+        let hdr_side = bw.into_bytes();
+        debug_assert_eq!(hdr_side.len(), 4 + side_bytes);
+
+        let start = out.len();
+        out.extend_from_slice(&hdr_side);
+        let copy_len = main_data_bytes.len().min(payload_bytes);
+        out.extend_from_slice(&main_data_bytes[..copy_len]);
+        if out.len() - start < frame_bytes {
+            out.resize(start + frame_bytes, 0);
+        }
+    }
+
+    /// Pack a single complete MPEG-1 Layer III frame into a new `Vec<u8>`.
     pub fn pack_frame(
         &mut self,
         header: FrameHeader,
@@ -132,20 +163,16 @@ impl BitReservoir {
         main_data_bytes: &[u8],
     ) -> Vec<u8> {
         let frame_bytes = frame_size_bytes(bitrate_kbps, sample_rate, header.padding);
-        let side_bytes = side_info_bytes(channels);
-        let payload_bytes = frame_bytes - 4 - side_bytes;
-
-        let mut bw = BitWriter::with_capacity(4 + side_bytes);
-        header.write_to(&mut bw);
-        write_side_info(&mut bw, channels, 0, granules);
-        let mut frame = bw.into_bytes();
-        debug_assert_eq!(frame.len(), 4 + side_bytes);
-
-        let copy_len = main_data_bytes.len().min(payload_bytes);
-        frame.extend_from_slice(&main_data_bytes[..copy_len]);
-        if frame.len() < frame_bytes {
-            frame.resize(frame_bytes, 0);
-        }
+        let mut frame = Vec::with_capacity(frame_bytes);
+        self.pack_frame_into(
+            header,
+            bitrate_kbps,
+            sample_rate,
+            channels,
+            granules,
+            main_data_bytes,
+            &mut frame,
+        );
         frame
     }
 }

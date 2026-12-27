@@ -135,33 +135,9 @@ pub struct QuantizedGranule {
     pub bits: usize,
 }
 
-/// Quantize a single MDCT spectral line using the ISO/IEC 11172-3 power-law formula.
-///
-/// Inverse formula in decoder: `x_hat = sign(ix) * |ix|^(4/3) * 2^(0.25 * (global_gain - 210))`.
-#[inline]
-fn quantize_sample(x: f64, inv_step: f64, max_ix: i32) -> i32 {
-    let ax = x.abs();
-    if ax < 1e-18 {
-        return 0;
-    }
-    let scaled = ax * inv_step;
-    let q = (scaled.powf(0.75) + 0.4054).floor() as i32;
-    let mag = q.clamp(0, max_ix);
-    if x < 0.0 && mag > 0 {
-        -mag
-    } else {
-        mag
-    }
-}
-
-/// Encode quantized spectrum `ix[0..576]` (values in `-1..=1` for Table 1 + Count1)
-/// into Huffman bits. Returns `(side_info, bytes, bit_count)`.
-fn encode_huffman_t1_c1(
-    ix: &[i32; 576],
-    global_gain: u8,
-    block_type: BlockType,
-) -> QuantizedGranule {
-    // Find last nonzero line (rounded up to a multiple of 4 for count1 quadruples).
+/// Count bits required by Count1 A, Count1 B, and Table 1 without allocating.
+/// Returns `(min_bits, mode)` where `mode`: `0 = T1`, `1 = C1A`, `2 = C1B`.
+fn count_huffman_t1_c1(ix: &[i32; 576]) -> (usize, u8, usize) {
     let mut last_nz = 0usize;
     for i in (0..576).rev() {
         if ix[i] != 0 {
@@ -169,7 +145,51 @@ fn encode_huffman_t1_c1(
             break;
         }
     }
+    if last_nz == 0 {
+        return (0, 0, 0);
+    }
 
+    let count1_end = (last_nz.div_ceil(4) * 4).min(576);
+    let mut bits_a = 0usize;
+    let mut bits_b = 0usize;
+    for chunk_start in (0..count1_end).step_by(4) {
+        let av = usize::from(ix[chunk_start] != 0);
+        let aw = usize::from(ix[chunk_start + 1] != 0);
+        let ax = usize::from(ix[chunk_start + 2] != 0);
+        let ay = usize::from(ix[chunk_start + 3] != 0);
+        let idx = (av << 3) | (aw << 2) | (ax << 1) | ay;
+        let signs = av + aw + ax + ay;
+        bits_a += HUFF_C1A_LEN[idx] as usize + signs;
+        bits_b += 4 + signs;
+    }
+
+    let big_pairs = last_nz.div_ceil(2);
+    let mut bits_t1 = 0usize;
+    for p in 0..big_pairs {
+        let ax = usize::from(ix[p * 2] != 0);
+        let ay = usize::from(ix[p * 2 + 1] != 0);
+        let idx = ax * 2 + ay;
+        bits_t1 += HUFF_T1_LEN[idx] as usize + ax + ay;
+    }
+
+    if bits_t1 <= bits_a && bits_t1 <= bits_b {
+        (bits_t1, 0, last_nz)
+    } else if bits_a <= bits_b {
+        (bits_a, 1, last_nz)
+    } else {
+        (bits_b, 2, last_nz)
+    }
+}
+
+/// Encode quantized spectrum `ix[0..576]` (values in `-1..=1` for Table 1 + Count1)
+/// into Huffman bits using the pre-selected mode.
+fn encode_huffman_t1_c1(
+    ix: &[i32; 576],
+    global_gain: u8,
+    block_type: BlockType,
+    mode: u8,
+    last_nz: usize,
+) -> QuantizedGranule {
     if last_nz == 0 {
         return QuantizedGranule {
             side: GranuleSideInfo {
@@ -183,70 +203,52 @@ fn encode_huffman_t1_c1(
         };
     }
 
-    // Use count1 region for the entire active spectrum up to multiple of 4.
-    let count1_end = last_nz.div_ceil(4) * 4;
-    let count1_end = count1_end.min(576);
-
-    // Try both Count1 Table A (table 32) and Table B (table 33), pick shorter.
-    let mut bw_a = BitWriter::with_capacity(64);
-    let mut bw_b = BitWriter::with_capacity(64);
-
-    for chunk_start in (0..count1_end).step_by(4) {
-        let v = ix[chunk_start];
-        let w = ix[chunk_start + 1];
-        let x = ix[chunk_start + 2];
-        let y = ix[chunk_start + 3];
-
-        let av = u8::from(v != 0);
-        let aw = u8::from(w != 0);
-        let ax = u8::from(x != 0);
-        let ay = u8::from(y != 0);
-        let idx = ((av << 3) | (aw << 2) | (ax << 1) | ay) as usize;
-
-        bw_a.write_bits(HUFF_C1A_CODE[idx] as u32, HUFF_C1A_LEN[idx] as u32);
-        let (code_b, len_b) = huff_c1b_code(idx as u8);
-        bw_b.write_bits(code_b as u32, len_b as u32);
-
-        for &val in &[v, w, x, y] {
-            if val != 0 {
-                let sign = u32::from(val < 0);
-                bw_a.write_bits(sign, 1);
-                bw_b.write_bits(sign, 1);
+    let mut bw = BitWriter::with_capacity(64);
+    let (big_values, table0, c1_select) = if mode == 0 {
+        let big_pairs = last_nz.div_ceil(2);
+        for p in 0..big_pairs {
+            let x = ix[p * 2];
+            let y = ix[p * 2 + 1];
+            let ax = usize::from(x != 0);
+            let ay = usize::from(y != 0);
+            let idx = ax * 2 + ay;
+            bw.write_bits(HUFF_T1_CODE[idx] as u32, HUFF_T1_LEN[idx] as u32);
+            if ax != 0 {
+                bw.write_bits(u32::from(x < 0), 1);
+            }
+            if ay != 0 {
+                bw.write_bits(u32::from(y < 0), 1);
             }
         }
-    }
-
-    let mut bw_t1 = BitWriter::with_capacity(64);
-    let big_pairs = last_nz.div_ceil(2);
-    for p in 0..big_pairs {
-        let x = ix[p * 2];
-        let y = ix[p * 2 + 1];
-        let ax = usize::from(x != 0);
-        let ay = usize::from(y != 0);
-        let idx = ax * 2 + ay;
-        bw_t1.write_bits(HUFF_T1_CODE[idx] as u32, HUFF_T1_LEN[idx] as u32);
-        if ax != 0 {
-            bw_t1.write_bits(u32::from(x < 0), 1);
+        (big_pairs as u16, 1u8, 0u8)
+    } else {
+        let count1_end = (last_nz.div_ceil(4) * 4).min(576);
+        for chunk_start in (0..count1_end).step_by(4) {
+            let v = ix[chunk_start];
+            let w = ix[chunk_start + 1];
+            let x = ix[chunk_start + 2];
+            let y = ix[chunk_start + 3];
+            let av = u8::from(v != 0);
+            let aw = u8::from(w != 0);
+            let ax = u8::from(x != 0);
+            let ay = u8::from(y != 0);
+            let idx = ((av << 3) | (aw << 2) | (ax << 1) | ay) as usize;
+            if mode == 1 {
+                bw.write_bits(HUFF_C1A_CODE[idx] as u32, HUFF_C1A_LEN[idx] as u32);
+            } else {
+                let (code_b, len_b) = huff_c1b_code(idx as u8);
+                bw.write_bits(code_b as u32, len_b as u32);
+            }
+            for &val in &[v, w, x, y] {
+                if val != 0 {
+                    bw.write_bits(u32::from(val < 0), 1);
+                }
+            }
         }
-        if ay != 0 {
-            bw_t1.write_bits(u32::from(y < 0), 1);
-        }
-    }
+        (0u16, 0u8, u8::from(mode == 2))
+    };
 
-    let bits_a = bw_a.bit_len();
-    let bits_b = bw_b.bit_len();
-    let bits_t1 = bw_t1.bit_len();
-
-    let (chosen_data, chosen_bits, big_values, table0, c1_select) =
-        if bits_t1 <= bits_a && bits_t1 <= bits_b {
-            (bw_t1.into_bytes(), bits_t1, big_pairs as u16, 1u8, 0u8)
-        } else if bits_a <= bits_b {
-            (bw_a.into_bytes(), bits_a, 0u16, 0u8, 0u8)
-        } else {
-            (bw_b.into_bytes(), bits_b, 0u16, 0u8, 1u8)
-        };
-
-    // For normal blocks, keep region0_count + region1_count + 2 <= 22.
+    let bits = bw.bit_len();
     let window_switching = block_type != BlockType::Normal;
     let (region0_count, region1_count) = if window_switching {
         if block_type == BlockType::Short {
@@ -259,7 +261,7 @@ fn encode_huffman_t1_c1(
     };
 
     let side = GranuleSideInfo {
-        part2_3_length: chosen_bits as u16,
+        part2_3_length: bits as u16,
         big_values,
         global_gain,
         scalefac_compress: 0,
@@ -277,15 +279,15 @@ fn encode_huffman_t1_c1(
 
     QuantizedGranule {
         side,
-        data: chosen_data,
-        bits: chosen_bits,
+        data: bw.into_bytes(),
+        bits,
     }
 }
 
 /// Quantize and Huffman-encode one granule within `max_bits` budget.
 ///
-/// Uses binary search over `global_gain` (0..=255) to maximize spectral fidelity
-/// while staying strictly within `max_bits`.
+/// Precomputes `|xr|^(3/4)` once per granule and uses allocation-free bit counting
+/// during the binary search over `global_gain` (0..=255).
 pub fn quantize_granule(
     xr: &[f64; 576],
     block_type: BlockType,
@@ -293,39 +295,68 @@ pub fn quantize_granule(
     quality: u8,
 ) -> QuantizedGranule {
     if max_bits < 16 {
-        return encode_huffman_t1_c1(&[0i32; 576], 210, block_type);
+        return encode_huffman_t1_c1(&[0i32; 576], 210, block_type, 0, 0);
     }
 
-    let max_xr = xr.iter().fold(0.0f64, |m, &v| m.max(v.abs()));
+    let mut xr_pow34 = [0.0f64; 576];
+    let mut signs = [false; 576];
+    let mut max_xr = 0.0f64;
+    for i in 0..576 {
+        let ax = xr[i].abs();
+        if ax > max_xr {
+            max_xr = ax;
+        }
+        if ax >= 1e-18 {
+            xr_pow34[i] = ax.powf(0.75);
+            signs[i] = xr[i] < 0.0;
+        }
+    }
     if max_xr < 1e-12 {
-        return encode_huffman_t1_c1(&[0i32; 576], 210, block_type);
+        return encode_huffman_t1_c1(&[0i32; 576], 210, block_type, 0, 0);
     }
 
     // Clamp lower bound so the peak MDCT coefficient matches max_ix without under-scaling.
     // Inverse formula: x_hat = sign(ix) * |ix|^(4/3) * 2^(0.25 * (global_gain - 210)).
-    // For max_ix = 1, peak matches at global_gain = 210 + 4 * log2(max_xr).
     let peak_gain = (210.0 + 4.0 * max_xr.log2()).ceil() as i32;
     let qual_floor = if quality >= 7 { 80 } else { 0 };
     let mut lo: i32 = peak_gain.max(qual_floor).clamp(0, 255);
     let mut hi: i32 = 255;
-    let mut best: Option<QuantizedGranule> = None;
 
-    // Binary search for lowest global_gain (highest fidelity) that fits in max_bits.
+    // Allocation-free binary search using precomputed |xr|^(3/4).
     let mut ix = [0i32; 576];
+    let mut best_gain: Option<(u8, u8, usize)> = None;
     while lo <= hi {
         let mid = (lo + hi) / 2;
-        let inv_step = 2.0f64.powf(-0.25 * (mid - 210) as f64);
+        let scale34 = 2.0f64.powf(-0.1875 * (mid - 210) as f64);
+        let thresh = 0.5946 / scale34; // (1.0 - 0.4054) / scale34
         for i in 0..576 {
-            ix[i] = quantize_sample(xr[i], inv_step, 1);
+            ix[i] = if xr_pow34[i] >= thresh {
+                if signs[i] { -1 } else { 1 }
+            } else {
+                0
+            };
         }
-        let encoded = encode_huffman_t1_c1(&ix, mid as u8, block_type);
-        if encoded.bits <= max_bits {
-            best = Some(encoded);
+        let (bits, mode, last_nz) = count_huffman_t1_c1(&ix);
+        if bits <= max_bits {
+            best_gain = Some((mid as u8, mode, last_nz));
             hi = mid - 1;
         } else {
             lo = mid + 1;
         }
     }
 
-    best.unwrap_or_else(|| encode_huffman_t1_c1(&[0i32; 576], 255, block_type))
+    if let Some((gain, mode, last_nz)) = best_gain {
+        let scale34 = 2.0f64.powf(-0.1875 * (gain as i32 - 210) as f64);
+        let thresh = 0.5946 / scale34;
+        for i in 0..576 {
+            ix[i] = if xr_pow34[i] >= thresh {
+                if signs[i] { -1 } else { 1 }
+            } else {
+                0
+            };
+        }
+        encode_huffman_t1_c1(&ix, gain, block_type, mode, last_nz)
+    } else {
+        encode_huffman_t1_c1(&[0i32; 576], 255, block_type, 0, 0)
+    }
 }

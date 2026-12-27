@@ -174,7 +174,7 @@ pub fn build_analysis_window() -> [f64; 512] {
         };
         let u = (i as f64 - 255.5) / 255.5;
         let kaiser = bessel_i0(beta * (1.0 - u * u).max(0.0).sqrt()) / i0_beta;
-        let val = sinc * kaiser * 2.0;
+        let val = sinc * kaiser * 3.6;
         // Match ISO/IEC 11172-3 Annex C alternating block sign for 64-sample strides.
         let block = i / 64;
         *coeff = if block % 2 == 1 { -val } else { val };

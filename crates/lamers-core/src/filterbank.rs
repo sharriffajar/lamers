@@ -94,9 +94,10 @@ impl PolyphaseFilterbank {
     ) {
         for (slot, out_slot) in out.iter_mut().enumerate() {
             let start = slot * SUBBANDS;
-            let mut chunk = [0.0f64; SUBBANDS];
-            chunk.copy_from_slice(&pcm[start..start + SUBBANDS]);
-            self.process_32(&chunk, slot, out_slot);
+            let chunk: &[f64; SUBBANDS] = pcm[start..start + SUBBANDS]
+                .try_into()
+                .expect("32-sample chunk");
+            self.process_32(chunk, slot, out_slot);
         }
     }
 
